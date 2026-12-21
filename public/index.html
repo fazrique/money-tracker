@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Money</title>
+<style>
+  :root{--bg:#0f1115;--card:#171a21;--line:#262b36;--txt:#e7e9ee;--mut:#8b93a7;--acc:#4f8cff;--bad:#ff4d4f;--ok:#2ecc71}
+  @media (prefers-color-scheme:light){:root{--bg:#f4f5f8;--card:#fff;--line:#e3e6ee;--txt:#15181f;--mut:#667085}}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 22px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  h1{font-size:18px;margin:0} select,button,input{font:inherit;background:var(--card);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
+  main{max-width:1000px;margin:0 auto;padding:16px}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:14px}
+  .tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}.tile span{color:var(--mut);font-size:12px}.tile b{display:block;font-size:22px;margin-top:2px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:760px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px}
+  h2{font-size:14px;color:var(--mut);margin:0 0 10px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+  .bar{display:flex;align-items:center;gap:10px;margin:6px 0;font-size:13px}.bar .l{width:110px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bar .t{flex:1;height:10px;background:var(--line);border-radius:5px;overflow:hidden}.bar .t i{display:block;height:100%;background:var(--acc)}.bar .v{width:90px;text-align:right}
+  .days{display:flex;gap:2px;align-items:flex-end;height:90px}.days i{flex:1;background:var(--acc);border-radius:2px 2px 0 0;min-height:1px;opacity:.85}.days i.e{background:var(--line)}
+  .bud .t i.over{background:var(--bad)}.bud .t i.warn{background:#f5a623}
+  table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--mut);font-weight:600}td.n{text-align:right;white-space:nowrap}
+  td select{padding:3px 6px;font-size:12px}.in{color:var(--ok)}.x{color:var(--mut);cursor:pointer}.x:hover{color:var(--bad)}
+  .empty{color:var(--mut);text-align:center;padding:30px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Money</h1>
+  <div style="display:flex;gap:8px;align-items:center">
+    <select id="month"></select>
+    <a href="/api/csv"><button>Export CSV</button></a>
+  </div>
+</header>
+<main>
+  <div class="tiles">
+    <div class="tile"><span>Spent this month</span><b id="spent">–</b></div>
+    <div class="tile"><span>Income</span><b id="income">–</b></div>
+    <div class="tile"><span>Net</span><b id="net">–</b></div>
+    <div class="tile"><span>Entries</span><b id="count">–</b></div>
+    <div class="tile"><span>Per day so far</span><b id="perday">–</b></div>
+  </div>
+  <div class="grid">
+    <div class="card"><h2>By category</h2><div id="cats"></div></div>
+    <div class="card"><h2>Top merchants</h2><div id="mers"></div></div>
+  </div>
+  <div class="card"><h2>Spend per day</h2><div class="days" id="days"></div><div id="dayLbl" style="display:flex;justify-content:space-between;color:var(--mut);font-size:11px;margin-top:4px"></div></div>
+  <div class="card bud"><h2>Weekly budgets</h2><div id="buds"></div></div>
+  <div class="card"><h2>Transactions</h2><div style="overflow:auto"><table><thead><tr><th>Date</th><th>Merchant</th><th>Category</th><th>Bank</th><th class="n">RM</th><th></th></tr></thead><tbody id="rows"></tbody></table></div></div>
+</main>
+<script>
+const $=s=>document.querySelector(s), rm=n=>'RM '+Number(n||0).toLocaleString('en-MY',{minimumFractionDigits:2,maximumFractionDigits:2});
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let month=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kuala_Lumpur'}).slice(0,7), CATS=[];
+async function load(){
+  const d=await (await fetch('/api/summary?month='+month)).json(); CATS=d.categories;
+  const ms=[...new Set([month,...d.months])]; $('#month').innerHTML=ms.map(m=>`<option ${m===month?'selected':''}>${m}</option>`).join('');
+  $('#spent').textContent=rm(d.spent); $('#income').textContent=rm(d.income); $('#net').textContent=rm(d.income-d.spent); $('#count').textContent=d.count;
+  const today=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kuala_Lumpur'}); const daysSoFar=month===today.slice(0,7)?+today.slice(8):new Date(+month.slice(0,4),+month.slice(5),0).getDate();
+  $('#perday').textContent=rm(d.spent/Math.max(1,daysSoFar));
+  const bars=(arr,max)=>arr.map(([k,v])=>`<div class="bar"><span class="l" title="${esc(k)}">${esc(k)}</span><span class="t"><i style="width:${Math.round(100*v/max)}%"></i></span><span class="v">${rm(v)}</span></div>`).join('')||'<div class="empty">nothing yet</div>';
+  $('#cats').innerHTML=bars(d.byCat,Math.max(1,...d.byCat.map(x=>x[1]))); $('#mers').innerHTML=bars(d.topMerchants,Math.max(1,...d.topMerchants.map(x=>x[1])));
+  const nDays=new Date(+month.slice(0,4),+month.slice(5),0).getDate(), vals=[]; for(let i=1;i<=nDays;i++){const k=month+'-'+String(i).padStart(2,'0'); vals.push(d.byDay[k]||0);}
+  const mx=Math.max(1,...vals); $('#days').innerHTML=vals.map((v,i)=>`<i class="${v?'':'e'}" style="height:${v?Math.max(3,Math.round(100*v/mx)):2}%" title="${month}-${String(i+1).padStart(2,'0')} · ${rm(v)}"></i>`).join('');
+  $('#dayLbl').innerHTML='<span>1</span><span>'+Math.round(nDays/2)+'</span><span>'+nDays+'</span>';
+  const b=Object.entries(d.budgets); $('#buds').innerHTML=b.length?b.map(([c,x])=>{const p=Math.round(100*x.week/x.budget);return `<div class="bar"><span class="l">${c}</span><span class="t"><i class="${p>100?'over':p>80?'warn':''}" style="width:${Math.min(100,p)}%"></i></span><span class="v">${rm(x.week)} / ${rm(x.budget)}</span></div>`}).join(''):'<div class="empty">No budgets. In Telegram: /budget Food 150</div>';
+  $('#rows').innerHTML=d.recent.map(t=>`<tr><td>${t.date}</td><td>${esc(t.merchant)}</td><td><select onchange="setCat('${t.id}',this.value)">${['',...CATS].map(c=>`<option value="${c}" ${c===(t.category||'')?'selected':''}>${c||'—'}</option>`).join('')}</select></td><td style="color:var(--mut)">${esc(t.bank)}${t.account?' ·'+esc(t.account):''}</td><td class="n ${t.dir==='in'?'in':''}">${t.dir==='in'?'+':''}${rm(t.amount)}</td><td><span class="x" title="delete" onclick="del('${t.id}')">✕</span></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Forward a bank SMS to the bot, or type "12 nasi lemak" to it.</td></tr>';
+}
+async function setCat(id,c){await fetch('/api/tx/'+id,{method:'POST',body:JSON.stringify({category:c})});load();}
+async function del(id){if(!confirm('Delete this entry?'))return;await fetch('/api/tx/'+id,{method:'POST',body:JSON.stringify({delete:true})});load();}
+$('#month').onchange=e=>{month=e.target.value;load()}; load(); setInterval(load,30000);
+</script>
+</body>
+</html>

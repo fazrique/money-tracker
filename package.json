@@ -1,0 +1,8 @@
+{
+  "name": "money-tracker",
+  "version": "1.0.0",
+  "description": "Personal money tracker fed by bank SMS forwarded to a Telegram bot. Dashboard + budgets + alerts. No dependencies.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "test": "node parsers.js --test" },
+  "engines": { "node": ">=18" }
+}
