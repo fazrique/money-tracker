@@ -42,7 +42,9 @@ transaction=false for OTPs, promos, login alerts, balance summaries, reminders, 
   } catch (e) { console.log("aiParse failed:", e.message); return null; }
 }
 // Notifications that are never transactions: don't bother the user with them
-const looksLikeNoise = t => !/(?:RM|MYR)\s*\d|\d+\.\d{2}/i.test(t) || /\b(?:OTP|TAC|verification code|one[- ]time|login|log in|logged in|password|promo|voucher|cashback up to|reminder|statement is ready|balance is)\b/i.test(t);
+// Not a transaction: no amount at all, or OTP/promo/reminder wording with none of the transaction verbs.
+const TX_VERBS = /\b(?:paid|payment|charged|debited|credited|transferred|transfer of|received|purchase|spent|withdraw(?:al|n)?|reload|refund)/i;
+const looksLikeNoise = t => !/(?:RM|MYR)\s*\d|\d+\.\d{2}/i.test(t.replace(/^RM\s?0(?:\.00)?\s+/i, "")) || (/\b(?:OTP|TAC|verification code|one[- ]time|login|log in|logged in|password|promo|voucher|cashback up to|reminder|statement is ready|balance is|available balance)\b/i.test(t) && !TX_VERBS.test(t));
 
 // ---------- storage (one JSON file) ----------
 const DATA_DIR = path.join(__dirname, "data"); fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -76,6 +78,9 @@ function categorize(merchant, dir) {
 function addTx(t, chatId) {
   const key = crypto.createHash("sha1").update(`${ymd(t.date)}|${t.amount}|${(t.merchant || "").toLowerCase()}|${t.dir}`).digest("hex").slice(0, 16);
   if (db.seen[key]) return { dup: true, id: db.seen[key] };
+  // same amount + direction recorded in the last 15 min = the same transaction arriving twice (push + SMS, different wording)
+  const twin = db.tx.slice(-20).find(x => x.dir === t.dir && Math.abs(x.amount - t.amount) < 0.005 && Date.now() - (x.at || 0) < 15 * 60e3);
+  if (twin) return { dup: true, id: twin.id };
   const tx = { id: crypto.randomBytes(5).toString("hex"), date: ymd(t.date), amount: +t.amount, dir: t.dir, merchant: t.merchant || "(unknown)",
     category: categorize(t.merchant, t.dir), bank: t.bank, account: t.account || "", raw: (t.raw || "").slice(0, 400), at: Date.now() };
   db.tx.push(tx); db.seen[key] = tx.id; save();
