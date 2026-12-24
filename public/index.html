@@ -21,6 +21,11 @@
   table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--mut);font-weight:600}td.n{text-align:right;white-space:nowrap}
   td select{padding:3px 6px;font-size:12px}.in{color:var(--ok)}.x{color:var(--mut);cursor:pointer}.x:hover{color:var(--bad)}
   .empty{color:var(--mut);text-align:center;padding:30px}
+  .bot .log{max-height:280px;overflow:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+  .bot .m{padding:8px 11px;border-radius:10px;font-size:13px;white-space:pre-wrap;max-width:85%}.bot .m.u{align-self:flex-end;background:var(--acc);color:#fff}.bot .m.b{align-self:flex-start;background:var(--bg);border:1px solid var(--line)}
+  .bot .kb{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}.bot .kb button{padding:3px 8px;font-size:12px}
+  .bot .row{display:flex;gap:8px}.bot .row input[type=text]{flex:1}.bot .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.bot .chips button{font-size:12px;padding:4px 9px;color:var(--mut)}
+  .bot label.up{display:inline-flex;align-items:center;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:7px 10px;background:var(--card)}.bot label.up input{display:none}
 </style>
 </head>
 <body>
@@ -32,6 +37,9 @@
   </div>
 </header>
 <main>
+  <div class="card bot"><h2>Bot</h2><div class="log" id="blog"><div class="m b">Same as Telegram: type <b>12 nasi lemak</b>, paste a bank SMS, ask <b>/today</b>, <b>remind me to pay Ali RM50 friday 5pm</b>, or upload a screenshot of your transaction list.</div></div>
+    <div class="row"><input type="text" id="bq" placeholder="Message the bot…" autocomplete="off"><label class="up" title="Upload a screenshot / receipt">📸<input type="file" id="bshot" accept="image/*"></label><button id="bgo">Send</button></div>
+    <div class="chips"><button data-q="/today">/today</button><button data-q="/week">/week</button><button data-q="/month">/month</button><button data-q="/last">/last</button><button data-q="/brief">/brief</button><button data-q="/reminders">/reminders</button><button data-q="/budgets">/budgets</button><button data-q="/undo">/undo</button></div></div>
   <div class="tiles">
     <div class="tile"><span>Spent this month</span><b id="spent">–</b></div>
     <div class="tile"><span>Income</span><b id="income">–</b></div>
@@ -51,8 +59,21 @@
 const $=s=>document.querySelector(s), rm=n=>'RM '+Number(n||0).toLocaleString('en-MY',{minimumFractionDigits:2,maximumFractionDigits:2});
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let month=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kuala_Lumpur'}).slice(0,7), CATS=[];
+let KEY=localStorage.getItem('dashKey')||'';
+async function api(path,opt={}){opt.headers=Object.assign({},opt.headers||{},KEY?{'x-key':KEY}:{}); let r=await fetch(path,opt);
+  if(r.status===401){KEY=prompt('Dashboard password (DASH_KEY on the server):')||''; localStorage.setItem('dashKey',KEY); opt.headers['x-key']=KEY; r=await fetch(path,opt);} return r;}
+function botSay(m,who){const d=document.createElement('div'); d.className='m '+who; d.textContent=m.text||m; if(m.keyboard){const kb=document.createElement('div'); kb.className='kb';
+  for(const row of m.keyboard) for(const b of row){const x=document.createElement('button'); x.textContent=b.text; x.onclick=async()=>{const [k,id,cat]=b.callback_data.split('|'); if(k!=='cat')return; const j=await (await api('/api/cat',{method:'POST',body:JSON.stringify({id,cat})})).json(); d.textContent=j.text||d.textContent; kb.remove(); load();}; kb.appendChild(x);} d.appendChild(kb);}
+  $('#blog').appendChild(d); $('#blog').scrollTop=1e9;}
+async function botSend(q){q=(q||'').trim(); if(!q)return; botSay(q,'u'); $('#bq').value=''; $('#bgo').disabled=true;
+  try{const j=await (await api('/api/chat',{method:'POST',body:JSON.stringify({text:q})})).json(); (j.replies||[]).forEach(r=>botSay(r,'b')); if(!(j.replies||[]).length) botSay('(no reply)','b');}catch(e){botSay('Error: '+e.message,'b');}
+  $('#bgo').disabled=false; $('#bq').focus(); load();}
+$('#bgo').onclick=()=>botSend($('#bq').value); $('#bq').onkeydown=e=>{if(e.key==='Enter')botSend($('#bq').value)};
+document.querySelectorAll('.bot .chips button').forEach(b=>b.onclick=()=>botSend(b.dataset.q));
+$('#bshot').onchange=async e=>{const f=e.target.files[0]; if(!f)return; botSay('📸 '+f.name,'u'); const d=document.createElement('div'); d.className='m b'; d.textContent='Reading…'; $('#blog').appendChild(d);
+  try{const j=await (await api('/api/shot',{method:'POST',headers:{'Content-Type':f.type||'image/jpeg'},body:f})).json(); d.remove(); (j.replies||[]).forEach(r=>botSay(r,'b'));}catch(err){d.textContent='Error: '+err.message;} e.target.value=''; load();};
 async function load(){
-  const d=await (await fetch('/api/summary?month='+month)).json(); CATS=d.categories;
+  const d=await (await api('/api/summary?month='+month)).json(); CATS=d.categories;
   const ms=[...new Set([month,...d.months])]; $('#month').innerHTML=ms.map(m=>`<option ${m===month?'selected':''}>${m}</option>`).join('');
   $('#spent').textContent=rm(d.spent); $('#income').textContent=rm(d.income); $('#net').textContent=rm(d.income-d.spent); $('#count').textContent=d.count;
   const today=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kuala_Lumpur'}); const daysSoFar=month===today.slice(0,7)?+today.slice(8):new Date(+month.slice(0,4),+month.slice(5),0).getDate();
@@ -65,8 +86,8 @@ async function load(){
   const b=Object.entries(d.budgets); $('#buds').innerHTML=b.length?b.map(([c,x])=>{const p=Math.round(100*x.week/x.budget);return `<div class="bar"><span class="l">${c}</span><span class="t"><i class="${p>100?'over':p>80?'warn':''}" style="width:${Math.min(100,p)}%"></i></span><span class="v">${rm(x.week)} / ${rm(x.budget)}</span></div>`}).join(''):'<div class="empty">No budgets. In Telegram: /budget Food 150</div>';
   $('#rows').innerHTML=d.recent.map(t=>`<tr><td>${t.date}</td><td>${esc(t.merchant)}</td><td><select onchange="setCat('${t.id}',this.value)">${['',...CATS].map(c=>`<option value="${c}" ${c===(t.category||'')?'selected':''}>${c||'—'}</option>`).join('')}</select></td><td style="color:var(--mut)">${esc(t.bank)}${t.account?' ·'+esc(t.account):''}</td><td class="n ${t.dir==='in'?'in':''}">${t.dir==='in'?'+':''}${rm(t.amount)}</td><td><span class="x" title="delete" onclick="del('${t.id}')">✕</span></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Forward a bank SMS to the bot, or type "12 nasi lemak" to it.</td></tr>';
 }
-async function setCat(id,c){await fetch('/api/tx/'+id,{method:'POST',body:JSON.stringify({category:c})});load();}
-async function del(id){if(!confirm('Delete this entry?'))return;await fetch('/api/tx/'+id,{method:'POST',body:JSON.stringify({delete:true})});load();}
+async function setCat(id,c){await api('/api/tx/'+id,{method:'POST',body:JSON.stringify({category:c})});load();}
+async function del(id){if(!confirm('Delete this entry?'))return;await api('/api/tx/'+id,{method:'POST',body:JSON.stringify({delete:true})});load();}
 $('#month').onchange=e=>{month=e.target.value;load()}; load(); setInterval(load,30000);
 </script>
 </body>
