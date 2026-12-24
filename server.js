@@ -116,12 +116,16 @@ const txLine = t => `${t.dir === "in" ? "💰" : "💸"} ${rm(t.amount)} · ${t.
 async function onMessage(msg, opts = {}) {
   const chat = msg.chat.id, text = (msg.text || msg.caption || "").trim();
   if (ALLOWED.size && !ALLOWED.has(String(chat))) return send(chat, "Private bot. Your chat id: " + chat);
+  const img = (msg.photo && msg.photo[msg.photo.length - 1]) || (msg.document && /^image\//.test(msg.document.mime_type || "") && msg.document);
+  if (img) return readScreenshot(chat, img.file_id, text);
+  if (msg.document && /pdf/i.test(msg.document.mime_type || "")) return send(chat, "PDFs not yet — send a screenshot of the transaction list instead.");
   if (!text) return;
   const cmd = text.split(/\s+/)[0].toLowerCase();
   if (cmd === "/start" || cmd === "/help") return send(chat,
     "Forward me any bank / e-wallet SMS and I'll record it.\n\nCommands:\n" +
     "/today · /week · /month — summaries\n/cash 12 nasi lemak — add a cash spend\n/budget Food 150 — weekly budget for a category\n/budgets — show budgets\n" +
     "/undo — delete the last entry\n/last — last 10 entries\n/rule tealive Food — merchant keyword → category\n\n" +
+    "📸 Send a screenshot of MAE / TnG / any transaction list or receipt — I read and record every transaction on it\n" +
     "remind me to pay Ali RM50 friday 5pm — natural-language reminder\n/reminders · /cancel 2 · /snooze 15\n" +
     "/brief — morning brief now (auto at " + briefTime() + ")\n/brief 07:30 — change the time · /city Shah Alam — weather city · /trip CODE — trip countdown\n\nYour chat id: " + chat +
     "\nDashboard: http://localhost:" + PORT);
@@ -184,6 +188,41 @@ async function poll() {
         try { if (u.message) await onMessage(u.message); else if (u.callback_query) await onCallback(u.callback_query); } catch (e) { console.error(e); } }
     } catch (e) { console.error("poll:", e.message); await new Promise(r => setTimeout(r, 3000)); }
   }
+}
+// ---------- screenshot / receipt reading (Gemini vision) ----------
+async function readScreenshot(chat, fileId, caption) {
+  if (!LLM_KEY) return send(chat, "Screenshot reading needs LLM_API_KEY set on the server.");
+  const f = await tg("getFile", { file_id: fileId }); if (!f || !f.file_path) return send(chat, "Couldn't fetch that image from Telegram.");
+  let b64, mime = /\.png$/i.test(f.file_path) ? "image/png" : "image/jpeg";
+  try { const r = await fetch(`${API.replace("/bot" + TOKEN, "")}/file/bot${TOKEN}/${f.file_path}`); b64 = Buffer.from(await r.arrayBuffer()).toString("base64"); } catch (e) { return send(chat, "Download failed: " + e.message); }
+  const p = klParts(new Date());
+  const sys = `You read screenshots of Malaysian banking / e-wallet apps (Maybank MAE, Maybank2u, TnG eWallet, CIMB, GrabPay, Shopee Pay, Boost, receipts). List EVERY money transaction visible. Reply JSON only: {"transactions":[{"amount":12.34,"dir":"out"|"in","merchant":"short name","date":"YYYY-MM-DD","bank":"MAE"}],"note":"anything unclear"}.
+Rules: amount in RM, positive number (ignore balances, limits, totals). dir: out = paid/debit/transfer out/purchase (often shown with a minus sign or red); in = credited/received/refund/salary (plus sign or green). date: the transaction's date; today is ${p.year}-${p.month}-${p.day}, use that year when the year is not shown, and today's date for "Today"; "Yesterday" = the day before. merchant = the payee/description without reference numbers. If the image has no transactions, return an empty list and say why in note.${caption ? " The user added this caption: " + caption.slice(0, 200) : ""}`;
+  const think = await send(chat, "Reading…");
+  try {
+    const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: LLM_MODEL, temperature: 0, max_tokens: 1500, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content: [{ type: "text", text: "Extract the transactions." }, { type: "image_url", image_url: { url: `data:${mime};base64,${b64}` } }] }] }) });
+    if (!r.ok) { const e = (await r.text()).slice(0, 160); console.log("vision http", r.status, e); return send(chat, "AI couldn't read it (" + r.status + "). Try a clearer screenshot."); }
+    let txt = (await r.json()).choices?.[0]?.message?.content || ""; txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const o = JSON.parse(txt.slice(txt.indexOf("{")));
+    const list = Array.isArray(o.transactions) ? o.transactions : [];
+    if (!list.length) return send(chat, "No transactions found on that screenshot." + (o.note ? "\n" + String(o.note).slice(0, 200) : ""));
+    const added = [], dups = [];
+    for (const x of list.slice(0, 40)) {
+      const amount = Math.round(Number(String(x.amount).replace(/[^\d.]/g, "")) * 100) / 100; if (!(amount > 0)) continue;
+      const dir = x.dir === "in" ? "in" : "out"; const date = /^\d{4}-\d{2}-\d{2}$/.test(x.date || "") ? x.date : ymd(new Date());
+      const merchant = String(x.merchant || "Unknown").slice(0, 60);
+      // same date + amount + direction already recorded (from a notification or an earlier screenshot) → skip
+      const twin = db.tx.find(t => t.date === date && t.dir === dir && Math.abs(t.amount - amount) < 0.005);
+      if (twin) { dups.push(twin); continue; }
+      const res = addTx({ amount, dir, merchant, date: new Date(date + "T12:00:00+08:00"), bank: String(x.bank || "Screenshot").slice(0, 20), raw: "screenshot" }, chat);
+      if (res.dup) dups.push(res); else added.push(res.tx);
+    }
+    const lines = added.map(txLine);
+    const msgText = (added.length ? `Added ${added.length}:\n` + lines.join("\n") : "Nothing new") + (dups.length ? `\nSkipped ${dups.length} already recorded.` : "") + (o.note ? `\n(${String(o.note).slice(0, 120)})` : "");
+    const unc = added.filter(t => !t.category);
+    await send(chat, msgText.slice(0, 3900));
+    for (const t of unc.slice(0, 5)) await send(chat, `Category for ${t.merchant} ${rm(t.amount)}?`, catKeyboard(t.id));
+  } catch (e) { console.log("vision failed:", e.message); return send(chat, "Couldn't read that image. Try cropping to the transaction list."); }
 }
 // ---------- reminders ----------
 const klParts = d => { const p = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hour12: false }).formatToParts(d); const o = {}; for (const x of p) o[x.type] = x.value; return o; };
