@@ -58,7 +58,7 @@ const DEFAULT_RULES = { tealive: "Food", kfc: "Food", mcd: "Food", mcdonald: "Fo
   tnb: "Bills", tenaga: "Bills", "air selangor": "Bills", unifi: "Bills", maxis: "Bills", celcom: "Bills", digi: "Bills", umobile: "Bills", "u mobile": "Bills", astro: "Bills", netflix: "Entertainment", spotify: "Entertainment", youtube: "Entertainment", steam: "Entertainment",
   clinic: "Health", klinik: "Health", pharmacy: "Health", farmasi: "Health", guardian: "Health", watsons: "Health", caring: "Health",
   duitnow: "Transfer", transfer: "Transfer", salary: "Income", gaji: "Income" };
-let db = { tx: [], rules: { ...DEFAULT_RULES }, budgets: {}, pending: {}, lastWeekly: "", seen: {} };
+let db = { tx: [], rules: { ...DEFAULT_RULES }, budgets: {}, pending: {}, lastWeekly: "", seen: {}, reminders: [], settings: {}, lastBrief: "" };
 try { db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, "utf8")) }; } catch { /* fresh */ }
 let saveT = null;
 const save = () => { clearTimeout(saveT); saveT = setTimeout(() => fs.writeFileSync(DB_FILE, JSON.stringify(db)), 300); };
@@ -102,7 +102,7 @@ function weekSpent(category) {
 }
 
 // ---------- Telegram ----------
-const API = `https://api.telegram.org/bot${TOKEN}`;
+const API = `${process.env.TELEGRAM_API || "https://api.telegram.org"}/bot${TOKEN}`;
 async function tg(method, body) {
   if (!TOKEN) return null;
   try { const r = await fetch(`${API}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -121,7 +121,9 @@ async function onMessage(msg, opts = {}) {
   if (cmd === "/start" || cmd === "/help") return send(chat,
     "Forward me any bank / e-wallet SMS and I'll record it.\n\nCommands:\n" +
     "/today · /week · /month — summaries\n/cash 12 nasi lemak — add a cash spend\n/budget Food 150 — weekly budget for a category\n/budgets — show budgets\n" +
-    "/undo — delete the last entry\n/last — last 10 entries\n/rule tealive Food — merchant keyword → category\n\nYour chat id: " + chat +
+    "/undo — delete the last entry\n/last — last 10 entries\n/rule tealive Food — merchant keyword → category\n\n" +
+    "remind me to pay Ali RM50 friday 5pm — natural-language reminder\n/reminders · /cancel 2 · /snooze 15\n" +
+    "/brief — morning brief now (auto at " + briefTime() + ")\n/brief 07:30 — change the time · /city Shah Alam — weather city · /trip CODE — trip countdown\n\nYour chat id: " + chat +
     "\nDashboard: http://localhost:" + PORT);
   if (cmd === "/today" || cmd === "/week" || cmd === "/month") {
     const d = nowKL(); let from;
@@ -141,6 +143,14 @@ async function onMessage(msg, opts = {}) {
   if (cmd === "/rule") { const m = text.match(/^\/rule\s+(.+?)\s+(\w+)$/i); const c = m && DEFAULT_CATS.find(x => x.toLowerCase() === m[2].toLowerCase());
     if (!c) return send(chat, "Use: /rule <merchant keyword> <Category>"); db.rules[m[1].toLowerCase()] = c; save(); return send(chat, `Rule saved: "${m[1]}" → ${c}`); }
 
+  // ---- reminders & brief ----
+  if (/^(?:\/remind(?:me)?\b|remind me\b|reminder\b)/i.test(text)) return addReminder(chat, text);
+  if (cmd === "/reminders") { const l = db.reminders.filter(r => r.chat === chat && !r.done).sort((a, b) => a.at - b.at); return send(chat, l.length ? l.map((r, i) => `${i + 1}. ${r.text} — ${whenText(r.at)}`).join("\n") + "\n\n/cancel N to remove" : "No reminders. Try: remind me to call mum tomorrow 7pm"); }
+  if (cmd === "/cancel") { const n = Number(text.split(/\s+/)[1]); const l = db.reminders.filter(r => r.chat === chat && !r.done).sort((a, b) => a.at - b.at); const r = l[n - 1]; if (!r) return send(chat, "Use /cancel N (see /reminders)"); r.done = true; save(); return send(chat, "Cancelled: " + r.text); }
+  if (cmd === "/snooze") { const mins = Number(text.split(/\s+/)[1]) || 10; const r = db.reminders.filter(x => x.chat === chat && x.done && x.fired).sort((a, b) => b.fired - a.fired)[0]; if (!r) return send(chat, "Nothing to snooze."); r.done = false; r.at = Date.now() + mins * 60e3; save(); return send(chat, `Snoozed ${mins} min: ${r.text}`); }
+  if (cmd === "/brief") { const t = text.match(/(\d{1,2})[:.](\d{2})/); if (t) { db.settings.briefTime = `${String(t[1]).padStart(2, "0")}:${t[2]}`; save(); return send(chat, `Morning brief at ${db.settings.briefTime} daily.`); } return send(chat, await brief(chat)); }
+  if (cmd === "/city") { const c = text.replace(/^\/city\s*/i, "").trim(); if (!c) return send(chat, "Weather city: " + (db.settings.city || "Shah Alam")); db.settings.city = c; db.settings.geo = null; save(); const g = await geo(); return send(chat, g ? `Weather city set: ${g.label}` : `Saved "${c}" but couldn't find it on the map — check spelling.`); }
+  if (cmd === "/trip") { const c = text.split(/\s+/)[1]; if (!c) return send(chat, "Use /trip CODE (the code after # in your trip link) or /trip off"); db.settings.trip = c.toLowerCase() === "off" ? "" : c.replace(/^#/, ""); save(); const t = await tripInfo(); return send(chat, db.settings.trip ? (t ? `Trip linked: ${t.name || db.settings.trip}` : "Saved, but couldn't load that trip right now.") : "Trip countdown off."); }
   let parsed = parseNotification(text) || parseQuick(text);
   if (!parsed) {
     if (opts.ingest && looksLikeNoise(text)) { console.log("ingest: ignored (not a transaction)"); return; }
@@ -175,6 +185,99 @@ async function poll() {
     } catch (e) { console.error("poll:", e.message); await new Promise(r => setTimeout(r, 3000)); }
   }
 }
+// ---------- reminders ----------
+const klParts = d => { const p = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hour12: false }).formatToParts(d); const o = {}; for (const x of p) o[x.type] = x.value; return o; };
+const klDate = (y, m, d, hh = 9, mm = 0) => new Date(`${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:00+08:00`).getTime();
+const whenText = at => { const d = new Date(at), p = klParts(d), t = klParts(new Date()); const day = p.day === t.day && p.month === t.month ? "today" : `${p.weekday} ${p.day}/${p.month}`; return `${day} ${p.hour}:${p.minute}`; };
+const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+// "remind me to X tomorrow 9am" / "in 20 min" / "friday 5pm" / "25/12 10:00" / "at 17:30" → {text, at}
+function parseReminder(raw) {
+  let t = raw.replace(/^\/remind(?:me)?\s*/i, "").replace(/^remind me\s*(?:to\s+)?/i, "").replace(/^reminder\s*(?:to\s+)?/i, "").trim();
+  const now = new Date(), p = klParts(now); let y = +p.year, mo = +p.month, d = +p.day, hh = null, mm = 0, found = false;
+  const eat = re => { const m = t.match(re); if (m) { t = (t.slice(0, m.index) + " " + t.slice(m.index + m[0].length)).replace(/\s+/g, " ").trim(); found = true; } return m; };
+  let m;
+  if ((m = eat(/\bin\s+(\d+)\s*(min(?:ute)?s?|h(?:ou)?rs?|days?)\b/i))) { const n = +m[1], u = m[2][0].toLowerCase(); const at = now.getTime() + n * (u === "m" ? 60e3 : u === "h" ? 3600e3 : 86400e3); return { text: t.replace(/\b(?:at|on)\s*$/i, "").trim(), at }; }
+  if ((m = eat(/\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b/))) { d = +m[1]; mo = +m[2]; if (m[3]) y = +m[3] < 100 ? 2000 + +m[3] : +m[3]; }
+  else if (eat(/\btomorrow\b/i)) { const n = new Date(klDate(y, mo, d) + 86400e3); const q = klParts(n); y = +q.year; mo = +q.month; d = +q.day; }
+  else if (eat(/\btoday\b|\btonight\b/i)) { if (/tonight/i.test(raw)) hh = 20; }
+  else if ((m = eat(/\b(?:on\s+|next\s+|this\s+)?(sun|mon|tue|wed|thu|fri|sat)[a-z]*\b/i))) { const want = DAYS.indexOf(m[1].toLowerCase()); const cur = DAYS.indexOf(p.weekday.toLowerCase().slice(0, 3)); let diff = (want - cur + 7) % 7; if (diff === 0 && !/this/i.test(m[0])) diff = 7; const n = new Date(klDate(y, mo, d) + diff * 86400e3); const q = klParts(n); y = +q.year; mo = +q.month; d = +q.day; }
+  if ((m = eat(/\b(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)\b/i))) { hh = +m[1] % 12 + (m[3].toLowerCase() === "pm" ? 12 : 0); mm = +(m[2] || 0); }
+  else if ((m = eat(/\b(?:at\s+)?(\d{1,2})[:.](\d{2})\b/))) { hh = +m[1]; mm = +m[2]; }
+  else if (eat(/\b(?:in the\s+)?morning\b/i)) hh = 8; else if (eat(/\b(?:in the\s+)?afternoon\b/i)) hh = 14; else if (eat(/\b(?:in the\s+)?evening\b/i)) hh = 18; else if (eat(/\bnoon\b/i)) hh = 12; else if (eat(/\bmidnight\b/i)) hh = 0;
+  if (!found) return null;
+  if (hh == null) hh = 9;
+  let at = klDate(y, mo, d, hh, mm);
+  if (at < now.getTime() - 60e3 && !/\d{1,2}[\/\-]\d{1,2}/.test(raw)) at += 86400e3;          // "at 5pm" when it's already 6pm → tomorrow
+  return { text: t.replace(/^(?:to|that)\s+/i, "").replace(/\s*\b(?:at|on)\s*$/i, "").trim() || "Reminder", at };
+}
+async function aiReminder(raw) {
+  if (!LLM_KEY) return null;
+  const p = klParts(new Date());
+  const sys = `Extract a reminder. Now is ${p.weekday} ${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} (Asia/Kuala_Lumpur). Reply JSON only: {"text":"what to remind, short, imperative","at":"YYYY-MM-DDTHH:MM"} in local time. Default 09:00 if no time; if the time already passed today, use tomorrow. Keep names and amounts in text. Malay/Manglish is fine.`;
+  try {
+    const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: LLM_MODEL, temperature: 0, max_tokens: 120, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content: raw.slice(0, 300) }] }) });
+    if (!r.ok) return null; let txt = (await r.json()).choices?.[0]?.message?.content || ""; txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const o = JSON.parse(txt.slice(txt.indexOf("{")));
+    const m = String(o.at || "").match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/); if (!m || !o.text) return null;
+    return { text: String(o.text).slice(0, 200), at: klDate(+m[1], +m[2], +m[3], +m[4], +m[5]) };
+  } catch (e) { console.log("aiReminder failed:", e.message); return null; }
+}
+async function addReminder(chat, raw) {
+  const r = parseReminder(raw) || await aiReminder(raw);
+  if (!r) return send(chat, "When? e.g. “remind me to pay Ali RM50 friday 5pm”, “… tomorrow 9am”, “… in 30 min”, “… 25/12 10:00”");
+  db.reminders.push({ id: crypto.randomBytes(4).toString("hex"), chat, text: r.text, at: r.at, done: false }); save();
+  return send(chat, `⏰ Got it: ${r.text} — ${whenText(r.at)}`);
+}
+setInterval(() => { const now = Date.now(); for (const r of db.reminders) if (!r.done && r.at <= now) { r.done = true; r.fired = now; save(); send(r.chat, `⏰ ${r.text}\n\n/snooze 10 · /snooze 60`); }
+  if (db.reminders.length > 500) db.reminders = db.reminders.filter(r => !r.done || now - (r.fired || 0) < 7 * 86400e3); }, 30000);
+
+// ---------- morning brief ----------
+const briefTime = () => db.settings.briefTime || process.env.BRIEF_TIME || "07:30";
+const TRIP_API = (process.env.TRIP_API || "https://trip-sync-01l7.onrender.com").replace(/\/$/, "");
+async function geo() {
+  if (db.settings.geo) return db.settings.geo;
+  const city = db.settings.city || process.env.BRIEF_CITY || "Shah Alam";
+  try { const j = await (await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en`)).json(); const h = j.results && j.results[0]; if (!h) return null;
+    db.settings.geo = { lat: h.latitude, lon: h.longitude, label: [h.name, h.country].filter(Boolean).join(", ") }; save(); return db.settings.geo; } catch { return null; }
+}
+const WXI = { 0: "☀️", 1: "🌤️", 2: "⛅", 3: "☁️", 45: "🌫️", 48: "🌫️", 51: "🌦️", 53: "🌦️", 55: "🌧️", 61: "🌧️", 63: "🌧️", 65: "🌧️", 80: "🌦️", 81: "🌧️", 82: "⛈️", 95: "⛈️", 96: "⛈️", 99: "⛈️" };
+async function weatherLine() {
+  const g = await geo(); if (!g) return "";
+  try { const j = await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${g.lat}&longitude=${g.lon}&daily=weather_code,temperature_2m_max,temperature_2m_min&hourly=precipitation_probability&timezone=${encodeURIComponent(TZ)}&forecast_days=1`)).json();
+    const pp = j.hourly.precipitation_probability || []; const am = Math.max(...pp.slice(6, 12)), pm = Math.max(...pp.slice(12, 19)), eve = Math.max(...pp.slice(19, 24));
+    const rain = [am >= 50 && "morning", pm >= 50 && "afternoon", eve >= 50 && "night"].filter(Boolean);
+    return `${WXI[j.daily.weather_code[0]] || "🌥️"} ${g.label.split(",")[0]} ${Math.round(j.daily.temperature_2m_max[0])}°/${Math.round(j.daily.temperature_2m_min[0])}°${rain.length ? ` · rain ${rain.join(" + ")}` : " · dry"}`; } catch { return ""; }
+}
+async function tripInfo() {
+  if (!db.settings.trip) return null;
+  try { const j = await (await fetch(`${TRIP_API}/t/${encodeURIComponent(db.settings.trip)}`)).json(); return j && j.state ? j.state : null; } catch { return null; }
+}
+async function brief(chat) {
+  const d = nowKL(), p = klParts(new Date()), today = ymd(d), yd = ymd(new Date(d.getTime() - 86400e3));
+  const lines = [`☀️ ${p.weekday} ${p.day}/${p.month}`];
+  const w = await weatherLine(); if (w) lines[0] += "  " + w;
+  const yt = db.tx.filter(t => t.date === yd && t.dir === "out"); const yin = db.tx.filter(t => t.date === yd && t.dir === "in").reduce((a, t) => a + t.amount, 0);
+  if (yt.length) { const byCat = {}; for (const t of yt) byCat[t.category || "Other"] = (byCat[t.category || "Other"] || 0) + t.amount;
+    lines.push(`💸 Yesterday ${rm(yt.reduce((a, t) => a + t.amount, 0))} (${Object.entries(byCat).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c, v]) => `${c.toLowerCase()} ${v.toFixed(0)}`).join(", ")})${yin ? ` · in ${rm(yin)}` : ""}`); }
+  else lines.push(`💸 Yesterday: nothing recorded${yin ? ` · in ${rm(yin)}` : ""}`);
+  const m = monthTotals(ym(d)); const daysLeft = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate() - d.getDate();
+  lines.push(`📊 ${p.month}/${p.year}: spent ${rm(m.spent)} · ${daysLeft} day${daysLeft === 1 ? "" : "s"} left`);
+  const over = Object.entries(db.budgets).map(([c, v]) => [c, weekSpent(c), v]).filter(([, s, v]) => s / v >= 0.8); if (over.length) lines.push(`⚠️ Budget: ` + over.map(([c, s, v]) => `${c} ${rm(s)}/${rm(v)}`).join(", "));
+  const trip = await tripInfo();
+  if (trip && trip.from) { const days = Math.round((new Date(trip.from + "T00:00:00+08:00") - new Date(today + "T00:00:00+08:00")) / 86400e3);
+    if (days > 0) lines.push(`✈️ ${trip.name || "Trip"} in ${days} day${days === 1 ? "" : "s"}`);
+    else if (today <= (trip.to || trip.from)) { const st = (trip.stops || []).filter(s => s.day === today).sort((a, b) => (a.time || "99").localeCompare(b.time || "99")); lines.push(`✈️ ${trip.name || "Trip"} · today: ` + (st.slice(0, 4).map(s => `${s.time || ""} ${s.name}`.trim()).join(" → ") || "nothing planned")); } }
+  const rem = db.reminders.filter(r => r.chat === chat && !r.done && ymd(new Date(r.at)) === today).sort((a, b) => a.at - b.at);
+  if (rem.length) lines.push(`⏰ Today: ` + rem.map(r => `${r.text} (${klParts(new Date(r.at)).hour}:${klParts(new Date(r.at)).minute})`).join(" · "));
+  return lines.join("\n");
+}
+setInterval(async () => {
+  const p = klParts(new Date()); const key = `${p.year}-${p.month}-${p.day}`;
+  if (`${p.hour}:${p.minute}` !== briefTime() || db.lastBrief === key) return;
+  db.lastBrief = key; save();
+  for (const c of ALLOWED) { try { send(Number(c), await brief(Number(c))); } catch (e) { console.log("brief failed:", e.message); } }
+}, 20000);
+
 // weekly summary
 setInterval(async () => {
   const d = nowKL(); const key = ymd(d);
