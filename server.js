@@ -18,6 +18,9 @@ const PORT = Number(process.env.PORT) || 4040;
 const LARGE = Number(process.env.LARGE_TXN) || 500;
 const WEEKLY_DAY = Number(process.env.WEEKLY_DAY ?? 0), WEEKLY_HOUR = Number(process.env.WEEKLY_HOUR ?? 20);
 const INGEST_KEY = (process.env.INGEST_KEY || "").trim();   // secret for /api/ingest (MacroDroid → app)
+const DASH_KEY = (process.env.DASH_KEY || "").trim();       // password for the web dashboard (empty = open, not recommended on the internet)
+const WEB_CHAT = -1; let webOut = [];                      // replies for the dashboard's bot panel are collected here instead of going to Telegram
+const owner = c => c === WEB_CHAT ? (Number([...ALLOWED][0]) || c) : c;
 const TZ = "Asia/Kuala_Lumpur";
 // Optional AI fallback when the regex parsers can't read a notification. Any OpenAI-compatible API;
 // defaults to Gemini: set LLM_API_KEY (aistudio.google.com key). Override LLM_BASE_URL / LLM_MODEL for others.
@@ -108,14 +111,14 @@ async function tg(method, body) {
   try { const r = await fetch(`${API}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const j = await r.json(); if (!j.ok) console.error("telegram:", method, j.description); return j.result; } catch (e) { console.error("telegram:", e.message); return null; }
 }
-const send = (chat_id, text, extra = {}) => tg("sendMessage", { chat_id, text, disable_web_page_preview: true, ...extra });
+const send = (chat_id, text, extra = {}) => { if (chat_id === WEB_CHAT) { webOut.push({ text, keyboard: extra.reply_markup && extra.reply_markup.inline_keyboard || null }); return Promise.resolve({ message_id: 0 }); } return tg("sendMessage", { chat_id, text, disable_web_page_preview: true, ...extra }); };
 const catKeyboard = id => ({ reply_markup: { inline_keyboard: chunk(DEFAULT_CATS.map(c => ({ text: c, callback_data: `cat|${id}|${c}` })), 4) } });
 const chunk = (a, n) => a.reduce((r, x, i) => (i % n ? r[r.length - 1].push(x) : r.push([x]), r), []);
 const txLine = t => `${t.dir === "in" ? "💰" : "💸"} ${rm(t.amount)} · ${t.merchant} · ${t.category || "❓"} · ${t.date} · ${t.bank}`;
 
 async function onMessage(msg, opts = {}) {
   const chat = msg.chat.id, text = (msg.text || msg.caption || "").trim();
-  if (ALLOWED.size && !ALLOWED.has(String(chat))) return send(chat, "Private bot. Your chat id: " + chat);
+  if (chat !== WEB_CHAT && ALLOWED.size && !ALLOWED.has(String(chat))) return send(chat, "Private bot. Your chat id: " + chat);
   const img = (msg.photo && msg.photo[msg.photo.length - 1]) || (msg.document && /^image\//.test(msg.document.mime_type || "") && msg.document);
   if (img) return readScreenshot(chat, img.file_id, text);
   if (msg.document && /pdf/i.test(msg.document.mime_type || "")) return send(chat, "PDFs not yet — send a screenshot of the transaction list instead.");
@@ -149,10 +152,10 @@ async function onMessage(msg, opts = {}) {
 
   // ---- reminders & brief ----
   if (/^(?:\/remind(?:me)?\b|remind me\b|reminder\b)/i.test(text)) return addReminder(chat, text);
-  if (cmd === "/reminders") { const l = db.reminders.filter(r => r.chat === chat && !r.done).sort((a, b) => a.at - b.at); return send(chat, l.length ? l.map((r, i) => `${i + 1}. ${r.text} — ${whenText(r.at)}`).join("\n") + "\n\n/cancel N to remove" : "No reminders. Try: remind me to call mum tomorrow 7pm"); }
-  if (cmd === "/cancel") { const n = Number(text.split(/\s+/)[1]); const l = db.reminders.filter(r => r.chat === chat && !r.done).sort((a, b) => a.at - b.at); const r = l[n - 1]; if (!r) return send(chat, "Use /cancel N (see /reminders)"); r.done = true; save(); return send(chat, "Cancelled: " + r.text); }
-  if (cmd === "/snooze") { const mins = Number(text.split(/\s+/)[1]) || 10; const r = db.reminders.filter(x => x.chat === chat && x.done && x.fired).sort((a, b) => b.fired - a.fired)[0]; if (!r) return send(chat, "Nothing to snooze."); r.done = false; r.at = Date.now() + mins * 60e3; save(); return send(chat, `Snoozed ${mins} min: ${r.text}`); }
-  if (cmd === "/brief") { const t = text.match(/(\d{1,2})[:.](\d{2})/); if (t) { db.settings.briefTime = `${String(t[1]).padStart(2, "0")}:${t[2]}`; save(); return send(chat, `Morning brief at ${db.settings.briefTime} daily.`); } return send(chat, await brief(chat)); }
+  if (cmd === "/reminders") { const l = db.reminders.filter(r => r.chat === owner(chat) && !r.done).sort((a, b) => a.at - b.at); return send(chat, l.length ? l.map((r, i) => `${i + 1}. ${r.text} — ${whenText(r.at)}`).join("\n") + "\n\n/cancel N to remove" : "No reminders. Try: remind me to call mum tomorrow 7pm"); }
+  if (cmd === "/cancel") { const n = Number(text.split(/\s+/)[1]); const l = db.reminders.filter(r => r.chat === owner(chat) && !r.done).sort((a, b) => a.at - b.at); const r = l[n - 1]; if (!r) return send(chat, "Use /cancel N (see /reminders)"); r.done = true; save(); return send(chat, "Cancelled: " + r.text); }
+  if (cmd === "/snooze") { const mins = Number(text.split(/\s+/)[1]) || 10; const r = db.reminders.filter(x => x.chat === owner(chat) && x.done && x.fired).sort((a, b) => b.fired - a.fired)[0]; if (!r) return send(chat, "Nothing to snooze."); r.done = false; r.at = Date.now() + mins * 60e3; save(); return send(chat, `Snoozed ${mins} min: ${r.text}`); }
+  if (cmd === "/brief") { const t = text.match(/(\d{1,2})[:.](\d{2})/); if (t) { db.settings.briefTime = `${String(t[1]).padStart(2, "0")}:${t[2]}`; save(); return send(chat, `Morning brief at ${db.settings.briefTime} daily.`); } return send(chat, await brief(owner(chat))); }
   if (cmd === "/city") { const c = text.replace(/^\/city\s*/i, "").trim(); if (!c) return send(chat, "Weather city: " + (db.settings.city || "Shah Alam")); db.settings.city = c; db.settings.geo = null; save(); const g = await geo(); return send(chat, g ? `Weather city set: ${g.label}` : `Saved "${c}" but couldn't find it on the map — check spelling.`); }
   if (cmd === "/trip") { const c = text.split(/\s+/)[1]; if (!c) return send(chat, "Use /trip CODE (the code after # in your trip link) or /trip off"); db.settings.trip = c.toLowerCase() === "off" ? "" : c.replace(/^#/, ""); save(); const t = await tripInfo(); return send(chat, db.settings.trip ? (t ? `Trip linked: ${t.name || db.settings.trip}` : "Saved, but couldn't load that trip right now.") : "Trip countdown off."); }
   let parsed = parseNotification(text) || parseQuick(text);
@@ -195,6 +198,10 @@ async function readScreenshot(chat, fileId, caption) {
   const f = await tg("getFile", { file_id: fileId }); if (!f || !f.file_path) return send(chat, "Couldn't fetch that image from Telegram.");
   let b64, mime = /\.png$/i.test(f.file_path) ? "image/png" : "image/jpeg";
   try { const r = await fetch(`${API.replace("/bot" + TOKEN, "")}/file/bot${TOKEN}/${f.file_path}`); b64 = Buffer.from(await r.arrayBuffer()).toString("base64"); } catch (e) { return send(chat, "Download failed: " + e.message); }
+  return readImage(chat, b64, mime, caption);
+}
+async function readImage(chat, b64, mime, caption) {
+  if (!LLM_KEY) return send(chat, "Screenshot reading needs LLM_API_KEY set on the server.");
   const p = klParts(new Date());
   const sys = `You read screenshots of Malaysian banking / e-wallet apps (Maybank MAE, Maybank2u, TnG eWallet, CIMB, GrabPay, Shopee Pay, Boost, receipts). List EVERY money transaction visible. Reply JSON only: {"transactions":[{"amount":12.34,"dir":"out"|"in","merchant":"short name","date":"YYYY-MM-DD","bank":"MAE"}],"note":"anything unclear"}.
 Rules: amount in RM, positive number (ignore balances, limits, totals). dir: out = paid/debit/transfer out/purchase (often shown with a minus sign or red); in = credited/received/refund/salary (plus sign or green). date: the transaction's date; today is ${p.year}-${p.month}-${p.day}, use that year when the year is not shown, and today's date for "Today"; "Yesterday" = the day before. merchant = the payee/description without reference numbers. If the image has no transactions, return an empty list and say why in note.${caption ? " The user added this caption: " + caption.slice(0, 200) : ""}`;
@@ -264,7 +271,7 @@ async function aiReminder(raw) {
 async function addReminder(chat, raw) {
   const r = parseReminder(raw) || await aiReminder(raw);
   if (!r) return send(chat, "When? e.g. “remind me to pay Ali RM50 friday 5pm”, “… tomorrow 9am”, “… in 30 min”, “… 25/12 10:00”");
-  db.reminders.push({ id: crypto.randomBytes(4).toString("hex"), chat, text: r.text, at: r.at, done: false }); save();
+  db.reminders.push({ id: crypto.randomBytes(4).toString("hex"), chat: owner(chat), text: r.text, at: r.at, done: false }); save();
   return send(chat, `⏰ Got it: ${r.text} — ${whenText(r.at)}`);
 }
 setInterval(() => { const now = Date.now(); for (const r of db.reminders) if (!r.done && r.at <= now) { r.done = true; r.fired = now; save(); send(r.chat, `⏰ ${r.text}\n\n/snooze 10 · /snooze 60`); }
@@ -330,8 +337,26 @@ setInterval(async () => {
 // ---------- web ----------
 const PUBLIC = path.join(__dirname, "public");
 const json = (res, o) => { res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(o)); };
+const readBody = req => new Promise(r => { const c = []; req.on("data", d => c.push(d)); req.on("end", () => r(Buffer.concat(c))); });
 http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
+  if (url.pathname.startsWith("/api/") && url.pathname !== "/api/ingest" && DASH_KEY) {
+    const k = req.headers["x-key"] || url.searchParams.get("key") || "";
+    if (k !== DASH_KEY) { res.writeHead(401, { "Content-Type": "application/json" }); return res.end('{"error":"key"}'); }
+  }
+  if (url.pathname === "/api/chat" && req.method === "POST") {                        // the dashboard's bot panel: same commands as Telegram
+    let text = ""; try { text = JSON.parse((await readBody(req)).toString("utf8") || "{}").text || ""; } catch {}
+    webOut = []; try { await onMessage({ chat: { id: WEB_CHAT }, text: String(text).slice(0, 2000), message_id: 0 }); } catch (e) { webOut.push({ text: "Error: " + e.message }); }
+    return json(res, { replies: webOut }); }
+  if (url.pathname === "/api/shot" && req.method === "POST") {                        // screenshot upload from the dashboard
+    const mime = (req.headers["content-type"] || "image/jpeg").split(";")[0]; const buf = await readBody(req);
+    if (!/^image\//.test(mime) || !buf.length || buf.length > 8e6) return json(res, { replies: [{ text: "Send an image under 8 MB." }] });
+    webOut = []; try { await readImage(WEB_CHAT, buf.toString("base64"), mime, url.searchParams.get("caption") || ""); } catch (e) { webOut.push({ text: "Error: " + e.message }); }
+    return json(res, { replies: webOut }); }
+  if (url.pathname === "/api/cat" && req.method === "POST") {                         // category button from the panel
+    let b = {}; try { b = JSON.parse((await readBody(req)).toString("utf8") || "{}"); } catch {}
+    const t = db.tx.find(x => x.id === b.id); if (t && DEFAULT_CATS.includes(b.cat)) { t.category = b.cat; db.rules[t.merchant.toLowerCase()] = b.cat; save(); return json(res, { ok: true, text: "Recorded " + txLine(t) }); }
+    return json(res, { ok: false }); }
   if (url.pathname === "/api/summary") { const month = url.searchParams.get("month") || ym(new Date()); const s = monthTotals(month);
     const bud = {}; for (const [c, v] of Object.entries(db.budgets)) bud[c] = { budget: v, week: weekSpent(c) };
     const months = [...new Set(db.tx.map(t => t.date.slice(0, 7)))].sort().reverse();
@@ -362,6 +387,7 @@ http.createServer(async (req, res) => {
 }).listen(PORT, () => {
   console.log(`Money tracker  →  http://localhost:${PORT}`);
   if (TOKEN) { console.log("Telegram bot: polling"); poll(); } else console.log("Telegram bot: off (fill TELEGRAM_BOT_TOKEN in .env)");
+  console.log(DASH_KEY ? "Dashboard: password protected (DASH_KEY)" : "Dashboard: OPEN — set DASH_KEY in env to protect it");
   console.log(INGEST_KEY ? `Ingest endpoint: /api/ingest?key=***&text=...` : "Ingest endpoint: off (set INGEST_KEY in .env for MacroDroid)");
   console.log(LLM_KEY ? `AI fallback: on (${LLM_MODEL})` : "AI fallback: off (set LLM_API_KEY to read unknown notification formats)");
 });
