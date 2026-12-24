@@ -78,6 +78,7 @@ const PARSERS = [
 
 function parseNotification(text, now = new Date()) {
   let t = String(text || "").replace(/\s+/g, " ").replace(/\s+text$/i, "").trim();   // MacroDroid may append the literal word "text"
+  t = t.replace(/^RM\s?0(?:\.00)?\s+/i, "");                                          // Malaysian bank SMS start with "RM0.00" (free SMS tag): not the amount
   if (!t) return null;
   // "AHMAD BIN ALI has transferred RM 1.00 to you." → money in from AHMAD BIN ALI
   const inFrom = t.match(/^(?:[A-Za-z0-9 ]+?:\s*)?(.+?)\s+has transferred\s+RM\s?([\d,]+\.\d{2})\s+to you/i);
@@ -111,7 +112,11 @@ if (require.main === module && process.argv.includes("--test")) {
     "FAZRIQUE ISYRAF BIN ABU B has transferred RM 1.00 to you. Tap here to check the transaction details. text",
     "You've transferred RM 1.00 to FAZRIQUE ISYRAF BIN ABU BAKAR's TOUCH N GO eWALLET account ending ****0795. REF: 619603238M text",
     "MAE: Transfer of RM 50.00 to ALI BIN AHMAD via DuitNow is successful. Ref 12345",
-    "TNG eWallet: You have received RM 1.00 from FAZRIQUE ISYRAF. Your balance is RM 21.00."
+    "TNG eWallet: You have received RM 1.00 from FAZRIQUE ISYRAF. Your balance is RM 21.00.",
+    "RM0.00 Maybank: Payment of RM12.00 via DuitNow QR to ABC ENTERPRISE on 24/12/26 10:15 is successful. Avail bal RM1,234.56",
+    "RM0 Maybank2u: Fund transfer of RM100.00 to AHMAD BIN ALI on 24/12/26 is successful. Ref 1234567",
+    "RM0.00 Maybank: RM1,000.00 credited into your acct ending 1234 from DUITNOW AHMAD ALI on 24/12/26 09:01. Avail bal RM2,234.56",
+    "RM0.00 Maybank: RM45.90 spent on your card ending 1234 at TEALIVE SETIA ALAM on 24/12/26 10:15. Not you? Call 1300886688"
   ];
   for (const s of samples) {
     const r = parseNotification(s, now) || parseQuick(s, now);
