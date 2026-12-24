@@ -19,6 +19,30 @@ const LARGE = Number(process.env.LARGE_TXN) || 500;
 const WEEKLY_DAY = Number(process.env.WEEKLY_DAY ?? 0), WEEKLY_HOUR = Number(process.env.WEEKLY_HOUR ?? 20);
 const INGEST_KEY = (process.env.INGEST_KEY || "").trim();   // secret for /api/ingest (MacroDroid → app)
 const TZ = "Asia/Kuala_Lumpur";
+// Optional AI fallback when the regex parsers can't read a notification. Any OpenAI-compatible API;
+// defaults to Gemini: set LLM_API_KEY (aistudio.google.com key). Override LLM_BASE_URL / LLM_MODEL for others.
+const LLM_KEY = (process.env.LLM_API_KEY || "").trim();
+const LLM_URL = (process.env.LLM_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai").replace(/\/$/, "");
+const LLM_MODEL = process.env.LLM_MODEL || "gemini-3.1-flash-lite";
+async function aiParse(text, now = new Date()) {
+  if (!LLM_KEY) return null;
+  const sys = `You read Malaysian bank / e-wallet notifications and SMS. Reply with JSON only: {"transaction":true|false,"amount":12.34,"dir":"out"|"in","merchant":"...","date":"YYYY-MM-DD"|null,"bank":"..."|null}.
+transaction=false for OTPs, promos, login alerts, balance summaries, reminders, anything that is not money actually moving. amount is the transaction amount in RM (ignore balances). dir: out = paid/debited/transferred away/purchase; in = received/credited/refund. merchant = who was paid or who paid, short (no account numbers, no "REF"). Use the date in the text if any, else null.`;
+  try {
+    const r = await fetch(`${LLM_URL}/chat/completions`, { method: "POST", headers: { Authorization: "Bearer " + LLM_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: LLM_MODEL, temperature: 0, max_tokens: 300, response_format: { type: "json_object" }, messages: [{ role: "system", content: sys }, { role: "user", content: text.slice(0, 1500) }] }) });
+    if (!r.ok) { console.log("aiParse http", r.status, (await r.text()).slice(0, 120)); return null; }
+    let txt = (await r.json()).choices?.[0]?.message?.content || ""; txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, ""); const i = txt.indexOf("{"); if (i > 0) txt = txt.slice(i);
+    const o = JSON.parse(txt);
+    if (!o || o.transaction === false) return { skip: true };
+    const amount = Math.round(Number(String(o.amount).replace(/[^\d.]/g, "")) * 100) / 100;
+    if (!(amount > 0)) return null;
+    const d = o.date && /^\d{4}-\d{2}-\d{2}$/.test(o.date) ? new Date(o.date + "T12:00:00") : now;
+    return { amount, dir: o.dir === "in" ? "in" : "out", merchant: String(o.merchant || "Unknown").slice(0, 60), account: "", date: isNaN(d) ? now : d, bank: o.bank ? String(o.bank).slice(0, 20) : "AI" };
+  } catch (e) { console.log("aiParse failed:", e.message); return null; }
+}
+// Notifications that are never transactions: don't bother the user with them
+const looksLikeNoise = t => !/(?:RM|MYR)\s*\d|\d+\.\d{2}/i.test(t) || /\b(?:OTP|TAC|verification code|one[- ]time|login|log in|logged in|password|promo|voucher|cashback up to|reminder|statement is ready|balance is)\b/i.test(t);
 
 // ---------- storage (one JSON file) ----------
 const DATA_DIR = path.join(__dirname, "data"); fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -84,7 +108,7 @@ const catKeyboard = id => ({ reply_markup: { inline_keyboard: chunk(DEFAULT_CATS
 const chunk = (a, n) => a.reduce((r, x, i) => (i % n ? r[r.length - 1].push(x) : r.push([x]), r), []);
 const txLine = t => `${t.dir === "in" ? "💰" : "💸"} ${rm(t.amount)} · ${t.merchant} · ${t.category || "❓"} · ${t.date} · ${t.bank}`;
 
-async function onMessage(msg) {
+async function onMessage(msg, opts = {}) {
   const chat = msg.chat.id, text = (msg.text || msg.caption || "").trim();
   if (ALLOWED.size && !ALLOWED.has(String(chat))) return send(chat, "Private bot. Your chat id: " + chat);
   if (!text) return;
@@ -112,8 +136,14 @@ async function onMessage(msg) {
   if (cmd === "/rule") { const m = text.match(/^\/rule\s+(.+?)\s+(\w+)$/i); const c = m && DEFAULT_CATS.find(x => x.toLowerCase() === m[2].toLowerCase());
     if (!c) return send(chat, "Use: /rule <merchant keyword> <Category>"); db.rules[m[1].toLowerCase()] = c; save(); return send(chat, `Rule saved: "${m[1]}" → ${c}`); }
 
-  const parsed = parseNotification(text) || parseQuick(text);
-  if (!parsed) return send(chat, "I couldn't find an amount in that. Forward a bank SMS, or type: 12 nasi lemak");
+  let parsed = parseNotification(text) || parseQuick(text);
+  if (!parsed) {
+    if (opts.ingest && looksLikeNoise(text)) { console.log("ingest: ignored (not a transaction)"); return; }
+    const ai = await aiParse(text);
+    if (ai && ai.skip) { console.log("ingest: AI says not a transaction"); if (!opts.ingest) return send(chat, "That doesn't look like a transaction."); return; }
+    parsed = ai;
+  }
+  if (!parsed) return send(chat, (opts.ingest ? "Couldn't read this notification:\n«" + text.slice(0, 160) + "»\n" : "I couldn't find an amount in that. ") + "Type it instead: 12 nasi lemak");
   const r = addTx(parsed, chat);
   if (r.dup) return send(chat, "Already recorded that one (same date, amount and merchant).");
   const t = r.tx;
@@ -174,7 +204,7 @@ http.createServer(async (req, res) => {
     const chat = [...ALLOWED][0];
     if (!chat) { res.writeHead(400); return res.end("set ALLOWED_CHAT_IDS first"); }
     console.log("ingest:", text.slice(0, 80));
-    await onMessage({ chat: { id: Number(chat) }, text, message_id: 0 });
+    await onMessage({ chat: { id: Number(chat) }, text, message_id: 0 }, { ingest: true });
     return json(res, { ok: true });
   }
   if (url.pathname === "/api/csv") { res.writeHead(200, { "Content-Type": "text/csv", "Content-Disposition": "attachment; filename=transactions.csv" });
@@ -186,4 +216,5 @@ http.createServer(async (req, res) => {
   console.log(`Money tracker  →  http://localhost:${PORT}`);
   if (TOKEN) { console.log("Telegram bot: polling"); poll(); } else console.log("Telegram bot: off (fill TELEGRAM_BOT_TOKEN in .env)");
   console.log(INGEST_KEY ? `Ingest endpoint: /api/ingest?key=***&text=...` : "Ingest endpoint: off (set INGEST_KEY in .env for MacroDroid)");
+  console.log(LLM_KEY ? `AI fallback: on (${LLM_MODEL})` : "AI fallback: off (set LLM_API_KEY to read unknown notification formats)");
 });
